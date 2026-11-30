@@ -19,6 +19,7 @@ from castle_harness.backends import (
     OpenAIBackend,
     ScriptedBackend,
 )
+from castle_harness.continual import reflect, system_prompt_with_lessons
 from castle_harness.env import CastleEnv
 from castle_harness.tasks import DEFAULT_TASKS
 
@@ -125,7 +126,8 @@ def make_backend(
     if name == "scripted":
         return ScriptedBackend(plan, execution_order)
     if name == "anthropic":
-        return AnthropicBackend(model, request_timeout=request_timeout)
+        url = base_url or os.environ.get("KT_API_BASE") or "https://api.anthropic.com"
+        return AnthropicBackend(model, url, request_timeout=request_timeout)
     if not base_url:
         raise ValueError("--base-url is required for openai")
     return OpenAIBackend(model, base_url, request_timeout=request_timeout)
@@ -153,6 +155,12 @@ def parse_args():
     )
     parser.add_argument(
         "--target-mode", choices=["positions", "image"], default="positions"
+    )
+    parser.add_argument(
+        "--reflect",
+        action="store_true",
+        help="Continual harness: after each task, reflect and carry lessons "
+        "forward in the system prompt (use with --condition keep)",
     )
     parser.add_argument("--record-trajectory", action="store_true")
     parser.add_argument("--trajectory-stride", type=int, default=5)
@@ -203,8 +211,6 @@ def archive_partial_episode(episode_path: Path) -> None:
 
 def main():
     args = parse_args()
-    if args.target_mode == "image" and args.backend == "anthropic":
-        raise ValueError("--target-mode image requires the openai or scripted backend")
     system_prompt_path = resolve_system_prompt(args.target_mode, args.system_prompt)
     target_ids = [value.strip() for value in args.tasks.split(",") if value.strip()]
     random.Random(args.order_seed).shuffle(target_ids)
@@ -221,6 +227,9 @@ def main():
         args.max_wall_s,
     )
     results_path = args.out / "results.jsonl"
+    lessons_path = args.out / "lessons.md"
+    lessons = lessons_path.read_text() if lessons_path.is_file() else ""
+    base_prompt = system_prompt_path.read_text() if args.reflect else ""
     completed_tasks = set()
     if args.resume and results_path.is_file():
         completed_tasks = {
@@ -259,6 +268,15 @@ def main():
                 env.execution_order,
                 args.request_timeout,
             )
+            episode_prompt_path = system_prompt_path
+            if args.reflect:
+                episode_prompt_path = (
+                    args.out / "prompts" / f"{order_index:03d}_{target_id}.txt"
+                )
+                episode_prompt_path.parent.mkdir(parents=True, exist_ok=True)
+                episode_prompt_path.write_text(
+                    system_prompt_with_lessons(base_prompt, lessons)
+                )
             try:
                 episode = run_episode(
                     env,
@@ -266,7 +284,7 @@ def main():
                     memory_dir,
                     budgets,
                     episode_path,
-                    system_prompt_path=system_prompt_path,
+                    system_prompt_path=episode_prompt_path,
                 )
             finally:
                 if args.record_trajectory:
@@ -292,6 +310,21 @@ def main():
             destination = snapshots / f"{order_index:03d}_{target_id}"
             shutil.copytree(memory_dir, destination, dirs_exist_ok=True)
             print(json.dumps(row, allow_nan=False), flush=True)
+            if args.reflect:
+                lessons, usage = reflect(backend, lessons, row, episode_path)
+                lessons_path.write_text(lessons)
+                lesson_snapshots = args.out / "lessons_snapshots"
+                lesson_snapshots.mkdir(exist_ok=True)
+                (lesson_snapshots / f"{order_index:03d}_{target_id}.md").write_text(
+                    lessons
+                )
+                with (args.out / "reflections.jsonl").open("a") as reflections:
+                    reflections.write(
+                        json.dumps(
+                            {"order_index": order_index, "target_id": target_id, **usage}
+                        )
+                        + "\n"
+                    )
 
 
 if __name__ == "__main__":
