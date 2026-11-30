@@ -37,6 +37,21 @@ Qwen3.8-27B, one episode per task, on 9 tasks (3 easy with 7 parts, 3 medium wit
 Per-task tables, token counts, timings and failure reasons are in
 `results/SUMMARY.md`. Each run folder has a `results.jsonl` and per-episode logs.
 
+### Claude: baseline vs continual harness
+
+Claude Opus 5.5, image-only, the same nine tasks in two task orders (18 paired
+episodes per arm). The baseline clears memory before every task. The continual
+harness keeps memory and, after every task, makes one reflection call whose
+rewritten lessons go into the next task's system prompt.
+
+| Arm | Passed | Mean parts correct | Tokens |
+|---|---|---|---|
+| Baseline (`--condition wipe`) | 8/18 | 97% | 6.4M |
+| Continual (`--condition keep --reflect`) | 13/18 | 99% | 7.3M |
+
+Continual wins 5 paired tasks and loses none. Details and the lessons it wrote
+are in `results/claude_opus55_continual_vs_baseline/`.
+
 ## Setup
 
 Use Linux x86_64, [Pixi](https://pixi.sh/), and an NVIDIA GPU with a working
@@ -106,6 +121,17 @@ For language-model evaluation, serve the model separately with
 pixi run --locked run-level1
 pixi run --locked run-level1-worked
 pixi run --locked run-level2
+```
+
+To run with Claude instead, pass `--backend anthropic --model claude-opus-5-5`.
+The key comes from `KT_ANTHROPIC_KEY` or `ANTHROPIC_API_KEY`, and `--base-url`
+(or `KT_API_BASE`) points at an API gateway if you use one. Image-only mode works
+with both backends. `--reflect` adds the continual-harness reflection step; the
+baseline-vs-continual comparison runs with:
+
+```bash
+SEED=0 DEVICE_BASELINE=cuda:0 DEVICE_CONTINUAL=cuda:1 bash scripts/run_continual_vs_baseline.sh
+python scripts/compare_arms.py runs/continual_vs_baseline/claude-opus-5-5
 ```
 
 Download every requested task explicitly before running. `BASE_URL`, `MODEL`,
