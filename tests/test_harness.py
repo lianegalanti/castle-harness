@@ -777,9 +777,64 @@ def test_anthropic_fake_http(monkeypatch):
         [{"role": "system", "content": "system"}, {"role": "user", "content": "go"}],
         [],
     )
-    assert captured["system"] == "system"
+    assert captured["system"][0]["text"] == "system"
+    assert captured["headers"]["x-api-key"] == "fake"
+    assert "tools" not in captured
     assert turn["tool_calls"][0]["name"] == "observe"
-    assert usage == {"input_tokens": 11, "output_tokens": 4}
+    assert usage["input_tokens"] == 11
+    assert usage["output_tokens"] == 4
+
+
+def test_anthropic_images_follow_tool_results(monkeypatch, tmp_path):
+    image = tmp_path / "top.png"
+    image.write_bytes(b"\x89PNG fake")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("KT_ANTHROPIC_KEY", "gateway")
+    captured = {}
+
+    def handler(url, headers, payload):
+        captured.update(payload, url=url, headers=headers)
+        return {
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {
+                "input_tokens": 5,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 20,
+                "output_tokens": 2,
+            },
+        }
+
+    backend = AnthropicBackend("claude-test", base_url="https://gw", requester=handler)
+    assert backend.supports_images
+    _, usage = backend.respond(
+        [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "go"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "t1", "name": "get_task", "arguments": {}}],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": "{}"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Target images"},
+                    {"type": "image_url", "image_url": {"url": str(image)}},
+                ],
+            },
+        ],
+        [],
+    )
+    assert captured["url"] == "https://gw/v1/messages"
+    assert captured["headers"]["x-api-key"] == "gateway"
+    roles = [message["role"] for message in captured["messages"]]
+    assert roles == ["user", "assistant", "user"]
+    last = captured["messages"][-1]["content"]
+    assert [block["type"] for block in last] == ["tool_result", "text", "image"]
+    assert last[-1]["source"]["media_type"] == "image/png"
+    assert last[-1]["cache_control"] == {"type": "ephemeral"}
+    assert usage["input_tokens"] == 125
 
 
 def test_openai_fake_http():
@@ -997,3 +1052,38 @@ def test_episode_scratch_directory_is_removed(tmp_path, monkeypatch):
     )
     assert not scratch.exists()
     assert (tmp_path / "memory").exists()
+
+
+def test_continual_reflect_rewrites_lessons(tmp_path):
+    from castle_harness.continual import reflect, system_prompt_with_lessons
+
+    log = tmp_path / "000_U1.jsonl"
+    log.write_text(
+        json.dumps(
+            {
+                "turn": 1,
+                "tool_calls": [
+                    {"id": "a", "name": "move_part", "arguments": {"part": 0}}
+                ],
+                "tool_results": [{"id": "a", "result": {"ok": False, "error": "x"}}],
+            }
+        )
+        + "\n"
+    )
+    seen = {}
+
+    class Fake:
+        def respond(self, messages, tools):
+            seen["messages"], seen["tools"] = messages, tools
+            return {"content": "- new lesson", "tool_calls": []}, {
+                "input_tokens": 3,
+                "output_tokens": 1,
+            }
+
+    lessons, usage = reflect(Fake(), "- old", {"passed": False}, log)
+    assert lessons == "- new lesson"
+    assert seen["tools"] == []
+    assert "move_part" in seen["messages"][1]["content"]
+    assert "- old" in seen["messages"][1]["content"]
+    assert system_prompt_with_lessons("base", "") == "base"
+    assert system_prompt_with_lessons("base", "- l").endswith("- l\n")

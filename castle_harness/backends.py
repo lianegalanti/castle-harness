@@ -109,8 +109,54 @@ class ScriptedBackend(Backend):
         }
 
 
+def _anthropic_api_key() -> str:
+    """Prefer the gateway key; fall back to a direct Anthropic key."""
+    key = os.environ.get("KT_ANTHROPIC_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        raise KeyError("set KT_ANTHROPIC_KEY (gateway) or ANTHROPIC_API_KEY")
+    return key
+
+
+def _anthropic_content(content):
+    """Convert harness message content (str or OpenAI-style parts) to blocks."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    blocks = []
+    for part in content:
+        if part.get("type") == "text":
+            blocks.append({"type": "text", "text": part["text"]})
+        elif part.get("type") == "image_url":
+            url = part["image_url"]["url"]
+            if url.startswith("data:"):
+                header, data = url.split(",", 1)
+                media_type = header.removeprefix("data:").split(";", 1)[0]
+            else:
+                image_path = Path(url.removeprefix("file://"))
+                if not image_path.is_file():
+                    raise FileNotFoundError(
+                        f"image reference does not exist: {image_path}"
+                    )
+                media_type = mimetypes.guess_type(image_path.name)[0] or "image/png"
+                data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+            blocks.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": data,
+                    },
+                }
+            )
+        else:
+            blocks.append(part)
+    return blocks
+
+
 class AnthropicBackend(Backend):
     """Anthropic Messages API backend using native tool-use blocks."""
+
+    supports_images = True
 
     def __init__(
         self,
@@ -118,11 +164,13 @@ class AnthropicBackend(Backend):
         base_url: str = "https://api.anthropic.com",
         requester=None,
         request_timeout: float = 600,
+        max_tokens: int = 8192,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.requester = requester
         self.request_timeout = request_timeout
+        self.max_tokens = max_tokens
 
     @staticmethod
     def _serialize(messages):
@@ -163,29 +211,59 @@ class AnthropicBackend(Backend):
                 else:
                     output.append({"role": "user", "content": [block]})
             else:
-                output.append({"role": "user", "content": message["content"]})
+                blocks = _anthropic_content(message["content"])
+                # Images follow the tool results in the same user turn.
+                if (
+                    output
+                    and output[-1]["role"] == "user"
+                    and isinstance(output[-1]["content"], list)
+                ):
+                    output[-1]["content"].extend(blocks)
+                else:
+                    output.append({"role": "user", "content": blocks})
         return system, output
+
+    @staticmethod
+    def _mark_cache(serialized):
+        """Put one rolling prompt-cache breakpoint on the newest block."""
+        if not serialized:
+            return
+        content = serialized[-1]["content"]
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+            serialized[-1]["content"] = content
+        if content:
+            content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
 
     def respond(self, messages, tools):
         system, serialized = self._serialize(messages)
+        self._mark_cache(serialized)
         payload = {
             "model": self.model,
-            "max_tokens": 8192,
-            "system": system,
+            "max_tokens": self.max_tokens,
             "messages": serialized,
-            "tools": [
+        }
+        if system:
+            payload["system"] = [
+                {
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        if tools:
+            payload["tools"] = [
                 {
                     "name": tool["function"]["name"],
                     "description": tool["function"]["description"],
                     "input_schema": tool["function"]["parameters"],
                 }
                 for tool in tools
-            ],
-        }
+            ]
         data = self._request_json(
             f"{self.base_url}/v1/messages",
             {
-                "x-api-key": os.environ["ANTHROPIC_API_KEY"],
+                "x-api-key": _anthropic_api_key(),
                 "anthropic-version": "2023-06-01",
                 "content-type": "application/json",
             },
@@ -206,9 +284,15 @@ class AnthropicBackend(Backend):
                 )
         turn["content"] = "\n".join(texts)
         usage = data.get("usage", {})
+        cache_read = int(usage.get("cache_read_input_tokens") or 0)
+        cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+        # input_tokens counts the whole prompt (cached or not) so token budgets
+        # mean the same thing as for backends without prompt caching.
         return turn, {
-            "input_tokens": int(usage.get("input_tokens", 0)),
+            "input_tokens": int(usage.get("input_tokens", 0)) + cache_read + cache_write,
             "output_tokens": int(usage.get("output_tokens", 0)),
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_write,
         }
 
 
