@@ -121,13 +121,21 @@ def make_backend(
     plan: dict,
     execution_order=None,
     request_timeout: float = 600,
+    effort: str | None = None,
+    keep_thinking: bool = False,
 ):
     """Construct the selected response backend."""
     if name == "scripted":
         return ScriptedBackend(plan, execution_order)
     if name == "anthropic":
         url = base_url or os.environ.get("KT_API_BASE") or "https://api.anthropic.com"
-        return AnthropicBackend(model, url, request_timeout=request_timeout)
+        return AnthropicBackend(
+            model,
+            url,
+            request_timeout=request_timeout,
+            effort=effort,
+            keep_thinking=keep_thinking,
+        )
     if not base_url:
         raise ValueError("--base-url is required for openai")
     return OpenAIBackend(model, base_url, request_timeout=request_timeout)
@@ -149,6 +157,16 @@ def parse_args():
     parser.add_argument("--base-url")
     parser.add_argument("--request-timeout", type=float, default=600)
     parser.add_argument(
+        "--effort",
+        choices=["low", "medium", "high", "xhigh", "max"],
+        help="anthropic only: output_config.effort (default: the model's own)",
+    )
+    parser.add_argument(
+        "--keep-thinking",
+        action="store_true",
+        help="anthropic only: replay thinking blocks in later turns",
+    )
+    parser.add_argument(
         "--system-prompt",
         type=Path,
         default=None,
@@ -161,6 +179,12 @@ def parse_args():
         action="store_true",
         help="Continual harness: after each task, reflect and carry lessons "
         "forward in the system prompt (use with --condition keep)",
+    )
+    parser.add_argument(
+        "--lessons-file",
+        type=Path,
+        help="Start from these lessons (added to every task's system prompt); "
+        "without --reflect they stay frozen",
     )
     parser.add_argument("--record-trajectory", action="store_true")
     parser.add_argument("--trajectory-stride", type=int, default=5)
@@ -228,8 +252,15 @@ def main():
     )
     results_path = args.out / "results.jsonl"
     lessons_path = args.out / "lessons.md"
-    lessons = lessons_path.read_text() if lessons_path.is_file() else ""
-    base_prompt = system_prompt_path.read_text() if args.reflect else ""
+    if lessons_path.is_file():
+        lessons = lessons_path.read_text()  # resuming a run
+    elif args.lessons_file is not None:
+        lessons = args.lessons_file.read_text()
+        lessons_path.write_text(lessons)
+    else:
+        lessons = ""
+    use_lessons = args.reflect or bool(lessons.strip())
+    base_prompt = system_prompt_path.read_text() if use_lessons else ""
     completed_tasks = set()
     if args.resume and results_path.is_file():
         completed_tasks = {
@@ -267,9 +298,11 @@ def main():
                 env.plan,
                 env.execution_order,
                 args.request_timeout,
+                effort=args.effort,
+                keep_thinking=args.keep_thinking,
             )
             episode_prompt_path = system_prompt_path
-            if args.reflect:
+            if use_lessons:
                 episode_prompt_path = (
                     args.out / "prompts" / f"{order_index:03d}_{target_id}.txt"
                 )

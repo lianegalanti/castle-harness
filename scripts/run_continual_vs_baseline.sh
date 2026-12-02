@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # Baseline vs continual harness on the nine image-only paper tasks, with Claude.
 #
-#   baseline:  --condition wipe            (memory cleared before every task)
-#   continual: --condition keep --reflect  (memory kept, plus a harness reflection
-#              after every task whose lessons go into the next system prompt)
+# Arms (ARMS, space-separated; default "baseline continual"):
+#   baseline:  --condition wipe            memory cleared before every task
+#   keep:      --condition keep            the agent's own memory is kept
+#   reflect:   --condition wipe --reflect  memory cleared, but the harness's
+#              lessons carry over in the system prompt
+#   continual: --condition keep --reflect  both
 #
-# Both arms see the same task order for a given seed. Put each arm on its own
-# GPU: two simulators sharing a busy card slow every move and can hit the
-# wall-clock budget.
+# Within a seed every arm sees the same task order. DEVICES lists one GPU per
+# arm, in ARMS order: two simulators sharing a busy card slow every move and
+# can hit the wall-clock budget. EXTRA_ARGS is passed to every run.
 #
 # The API endpoint is BASE_URL, else KT_API_BASE, else api.anthropic.com. The
 # key comes from KT_ANTHROPIC_KEY or ANTHROPIC_API_KEY, or is read from KEY_FILE
 # only inside the command that needs it, so it is never printed.
 #
-# Usage: SEED=0 DEVICE_BASELINE=cuda:6 DEVICE_CONTINUAL=cuda:7 \
+# Usage: SEED=0 ARMS="baseline continual" DEVICES="cuda:6 cuda:7" \
 #        KEY_FILE=~/.anthropic_key bash scripts/run_continual_vs_baseline.sh
 set -euo pipefail
 
@@ -22,11 +25,13 @@ cd "$ROOT"
 
 SEED="${SEED:-0}"
 MODEL="${MODEL:-claude-opus-5-5}"
+TAG="${TAG:-$MODEL}"
 BASE_URL="${BASE_URL:-${KT_API_BASE:-https://api.anthropic.com}}"
 OUT_ROOT="${OUT_ROOT:-$ROOT/runs/continual_vs_baseline}"
-DEVICE_BASELINE="${DEVICE_BASELINE:-cuda:0}"
-DEVICE_CONTINUAL="${DEVICE_CONTINUAL:-cuda:1}"
+ARMS="${ARMS:-baseline continual}"
+DEVICES="${DEVICES:-cuda:0 cuda:1}"
 KEY_FILE="${KEY_FILE:-}"
+read -r -a extra <<< "${EXTRA_ARGS:-}"
 
 common=(
   --backend anthropic --base-url "$BASE_URL" --model "$MODEL"
@@ -36,17 +41,32 @@ common=(
   --request-timeout 600 --record-trajectory --trajectory-stride 5 --resume
 )
 
-launch() {
-  local arm="$1" device="$2"
-  shift 2
-  local out="$OUT_ROOT/${MODEL}/seed${SEED}/${arm}"
-  mkdir -p "$out"
-  KT_ANTHROPIC_KEY="${KT_ANTHROPIC_KEY:-$([[ -n "$KEY_FILE" ]] && cat "$KEY_FILE")}" \
-    nohup pixi run --locked run "${common[@]}" --out "$out" --device "$device" "$@" \
-    >> "$out/run.log" 2>&1 < /dev/null &
-  echo "$arm seed$SEED pid $! -> $out"
+arm_args() {
+  case "$1" in
+    baseline) echo "--condition wipe" ;;
+    keep) echo "--condition keep" ;;
+    reflect) echo "--condition wipe --reflect" ;;
+    continual) echo "--condition keep --reflect" ;;
+    *) echo "unknown arm: $1" >&2; return 1 ;;
+  esac
 }
 
-launch baseline "$DEVICE_BASELINE" --condition wipe
-launch continual "$DEVICE_CONTINUAL" --condition keep --reflect
+read -r -a arms <<< "$ARMS"
+read -r -a devices <<< "$DEVICES"
+if (( ${#devices[@]} < ${#arms[@]} )); then
+  echo "DEVICES needs one GPU per arm (${#arms[@]} arms)" >&2
+  exit 1
+fi
+
+for i in "${!arms[@]}"; do
+  arm="${arms[$i]}"
+  read -r -a flags <<< "$(arm_args "$arm")"
+  out="$OUT_ROOT/${TAG}/seed${SEED}/${arm}"
+  mkdir -p "$out"
+  KT_ANTHROPIC_KEY="${KT_ANTHROPIC_KEY:-$([[ -n "$KEY_FILE" ]] && cat "$KEY_FILE")}" \
+    nohup pixi run --locked run "${common[@]}" ${extra[@]+"${extra[@]}"} \
+      --out "$out" --device "${devices[$i]}" "${flags[@]}" \
+    >> "$out/run.log" 2>&1 < /dev/null &
+  echo "$arm seed$SEED pid $! on ${devices[$i]} -> $out"
+done
 wait
