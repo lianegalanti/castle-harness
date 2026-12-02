@@ -329,7 +329,7 @@ def test_system_prompt_cli_is_threaded(monkeypatch, tmp_path):
 
     captured = {}
 
-    def fake_make_backend(*args):
+    def fake_make_backend(*args, **kwargs):
         captured["request_timeout"] = args[-1]
         return object()
 
@@ -401,7 +401,7 @@ def test_resume_skips_completed_tasks_and_preserves_keep_memory(monkeypatch, tmp
             target_id: tmp_path / target_id for target_id in ("U0008", "U0080", "U0149")
         },
     )
-    monkeypatch.setattr(harness_run, "make_backend", lambda *args: object())
+    monkeypatch.setattr(harness_run, "make_backend", lambda *args, **kwargs: object())
     captured = {"tasks": []}
 
     class StubEnv:
@@ -1087,3 +1087,85 @@ def test_continual_reflect_rewrites_lessons(tmp_path):
     assert "- old" in seen["messages"][1]["content"]
     assert system_prompt_with_lessons("base", "") == "base"
     assert system_prompt_with_lessons("base", "- l").endswith("- l\n")
+
+
+def test_anthropic_keep_thinking_replays_blocks_and_sends_effort(monkeypatch):
+    monkeypatch.setenv("KT_ANTHROPIC_KEY", "k")
+    sent = []
+    reply = [
+        {"type": "thinking", "thinking": "", "signature": "sig"},
+        {"type": "tool_use", "id": "t1", "name": "observe", "input": {}},
+    ]
+
+    def handler(url, headers, payload):
+        sent.append(json.loads(json.dumps(payload)))
+        return {
+            "content": reply,
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 9,
+                "output_tokens_details": {"thinking_tokens": 7},
+            },
+        }
+
+    backend = AnthropicBackend(
+        "m", base_url="https://gw", requester=handler, effort="high", keep_thinking=True
+    )
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
+    turn, usage = backend.respond(messages, [])
+    assert usage["thinking_tokens"] == 7
+    assert sent[0]["output_config"] == {"effort": "high"}
+    messages.append({"role": "assistant", **turn})
+    messages.append({"role": "tool", "tool_call_id": "t1", "content": "{}"})
+    backend.respond(messages, [])
+    assert sent[1]["messages"][1] == {"role": "assistant", "content": reply}
+
+    plain = AnthropicBackend("m", base_url="https://gw", requester=handler)
+    turn, _ = plain.respond(messages[:2], [])
+    assert "anthropic_blocks" not in turn
+    assert "output_config" not in sent[-1]
+
+
+def test_frozen_lessons_file_reaches_every_prompt_without_reflect(monkeypatch, tmp_path):
+    prompt = tmp_path / "base.txt"
+    prompt.write_text("BASE")
+    lessons = tmp_path / "lessons_in.md"
+    lessons.write_text("- frozen lesson")
+    output = tmp_path / "out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run.py", "--tasks", "U0008,U0080", "--backend", "scripted",
+            "--out", str(output), "--system-prompt", str(prompt),
+            "--condition", "wipe", "--lessons-file", str(lessons),
+        ],
+    )
+    monkeypatch.setattr(
+        harness_run,
+        "resolve_attempts",
+        lambda ids: {target: tmp_path for target in ids},
+    )
+
+    class StubEnv:
+        def __init__(self, *_args, **_kwargs):
+            self.plan, self.execution_order, self.active_part_count = {}, [], 1
+
+    prompts = []
+
+    def fake_run_episode(*args, **kwargs):
+        prompts.append(Path(kwargs["system_prompt_path"]).read_text())
+        return {"passed": True, "parts_correct": 1}
+
+    monkeypatch.setattr(harness_run, "CastleEnv", StubEnv)
+    monkeypatch.setattr(harness_run, "make_backend", lambda *a, **k: object())
+    monkeypatch.setattr(harness_run, "run_episode", fake_run_episode)
+    monkeypatch.setattr(
+        harness_run, "reflect", lambda *a: pytest.fail("reflect must not run")
+    )
+
+    harness_run.main()
+
+    assert len(prompts) == 2
+    assert all(p.startswith("BASE") and p.endswith("- frozen lesson\n") for p in prompts)
+    assert (output / "lessons.md").read_text() == "- frozen lesson"

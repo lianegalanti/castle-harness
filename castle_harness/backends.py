@@ -30,6 +30,23 @@ def _post_json(
             with request.urlopen(call, timeout=timeout) as response:
                 return json.loads(response.read())
         except HTTPError as error:
+            if error.code == 429:
+                # Keep what the server says about the limit (never request
+                # headers, so no key), then fail without retrying.
+                limit_headers = {
+                    name: value
+                    for name, value in (error.headers or {}).items()
+                    if name.lower() == "retry-after" or "ratelimit" in name.lower()
+                }
+                try:
+                    body = error.read()[:500].decode("utf-8", "replace")
+                except Exception:  # noqa: BLE001
+                    body = ""
+                raise HTTPError(
+                    error.url, 429,
+                    f"Too Many Requests; headers={limit_headers}; body={body}",
+                    error.headers, None,
+                ) from error
             if not 500 <= error.code < 600:
                 raise
             retry_error = error
@@ -165,15 +182,24 @@ class AnthropicBackend(Backend):
         requester=None,
         request_timeout: float = 600,
         max_tokens: int = 8192,
+        effort: str | None = None,
+        keep_thinking: bool = False,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.requester = requester
         self.request_timeout = request_timeout
         self.max_tokens = max_tokens
+        # None sends no output_config, so the model's default effort applies
+        # (medium on claude-opus-5-5, which always thinks adaptively).
+        self.effort = effort
+        # Pass each assistant turn back exactly as returned, thinking blocks
+        # included. Without it only text and tool_use blocks are replayed and
+        # the API silently drops the model's earlier reasoning.
+        self.keep_thinking = keep_thinking
 
     @staticmethod
-    def _serialize(messages):
+    def _serialize(messages, keep_thinking: bool = False):
         system = "\n".join(
             message["content"] for message in messages if message["role"] == "system"
         )
@@ -182,7 +208,11 @@ class AnthropicBackend(Backend):
             role = message["role"]
             if role == "system":
                 continue
-            if role == "assistant":
+            if role == "assistant" and keep_thinking and message.get("anthropic_blocks"):
+                output.append(
+                    {"role": "assistant", "content": list(message["anthropic_blocks"])}
+                )
+            elif role == "assistant":
                 content = []
                 if message.get("content"):
                     content.append({"type": "text", "text": message["content"]})
@@ -236,13 +266,15 @@ class AnthropicBackend(Backend):
             content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
 
     def respond(self, messages, tools):
-        system, serialized = self._serialize(messages)
+        system, serialized = self._serialize(messages, self.keep_thinking)
         self._mark_cache(serialized)
         payload = {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "messages": serialized,
         }
+        if self.effort:
+            payload["output_config"] = {"effort": self.effort}
         if system:
             payload["system"] = [
                 {
@@ -283,9 +315,12 @@ class AnthropicBackend(Backend):
                     }
                 )
         turn["content"] = "\n".join(texts)
+        if self.keep_thinking:
+            turn["anthropic_blocks"] = data.get("content", [])
         usage = data.get("usage", {})
         cache_read = int(usage.get("cache_read_input_tokens") or 0)
         cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+        details = usage.get("output_tokens_details") or {}
         # input_tokens counts the whole prompt (cached or not) so token budgets
         # mean the same thing as for backends without prompt caching.
         return turn, {
@@ -293,6 +328,7 @@ class AnthropicBackend(Backend):
             "output_tokens": int(usage.get("output_tokens", 0)),
             "cache_read_input_tokens": cache_read,
             "cache_creation_input_tokens": cache_write,
+            "thinking_tokens": int(details.get("thinking_tokens") or 0),
         }
 
 
