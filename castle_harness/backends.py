@@ -6,6 +6,7 @@ import base64
 import json
 import mimetypes
 import os
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,23 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 _RETRY_BACKOFF_SECONDS = (10, 30, 60)
+# A shared gateway key allows only a few requests in flight at once. When it
+# answers 429 for that reason, wait and resend; give up after this long.
+_CONCURRENCY_WAIT_MAX_S = 1800
+
+
+def _rate_limit_details(error: HTTPError) -> tuple[dict[str, str], str]:
+    """The server's rate-limit headers and body (never request headers)."""
+    limit_headers = {
+        name: value
+        for name, value in (error.headers or {}).items()
+        if name.lower() == "retry-after" or "ratelimit" in name.lower()
+    }
+    try:
+        body = error.read()[:500].decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        body = ""
+    return limit_headers, body
 
 
 def _post_json(
@@ -24,29 +42,34 @@ def _post_json(
 ):
     encoded = json.dumps(payload).encode()
     call = request.Request(url, data=encoded, headers=headers, method="POST")
-    for retry_number in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+    retry_number = 0
+    waited = 0.0
+    waits = 0
+    while True:
         retry_error = None
         try:
             with request.urlopen(call, timeout=timeout) as response:
                 return json.loads(response.read())
         except HTTPError as error:
             if error.code == 429:
-                # Keep what the server says about the limit (never request
-                # headers, so no key), then fail without retrying.
-                limit_headers = {
-                    name: value
-                    for name, value in (error.headers or {}).items()
-                    if name.lower() == "retry-after" or "ratelimit" in name.lower()
-                }
-                try:
-                    body = error.read()[:500].decode("utf-8", "replace")
-                except Exception:  # noqa: BLE001
-                    body = ""
-                raise HTTPError(
-                    error.url, 429,
-                    f"Too Many Requests; headers={limit_headers}; body={body}",
-                    error.headers, None,
-                ) from error
+                limit_headers, body = _rate_limit_details(error)
+                message = f"Too Many Requests; headers={limit_headers}; body={body}"
+                if "concurrency limit" in body and waited < _CONCURRENCY_WAIT_MAX_S:
+                    try:
+                        after = float(limit_headers.get("Retry-After")
+                                      or limit_headers.get("retry-after") or 0)
+                    except ValueError:
+                        after = 0.0
+                    delay = max(after, min(60.0, 5.0 * 2 ** min(waits, 4)))
+                    delay += random.uniform(0, delay / 2)
+                    waits += 1
+                    waited += delay
+                    if on_retry is not None:
+                        on_retry({"event": "concurrency_wait", "attempt": waits,
+                                  "sleep_s": round(delay, 1)})
+                    time.sleep(delay)
+                    continue
+                raise HTTPError(error.url, 429, message, error.headers, None) from error
             if not 500 <= error.code < 600:
                 raise
             retry_error = error
@@ -64,6 +87,7 @@ def _post_json(
                 }
             )
         time.sleep(_RETRY_BACKOFF_SECONDS[retry_number])
+        retry_number += 1
 
 
 class Backend:
