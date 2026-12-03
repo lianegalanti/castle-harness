@@ -1169,3 +1169,55 @@ def test_frozen_lessons_file_reaches_every_prompt_without_reflect(monkeypatch, t
     assert len(prompts) == 2
     assert all(p.startswith("BASE") and p.endswith("- frozen lesson\n") for p in prompts)
     assert (output / "lessons.md").read_text() == "- frozen lesson"
+
+
+def _rate_limited(body: bytes):
+    import io
+    from email.message import Message
+
+    headers = Message()
+    headers["Retry-After"] = "1"
+    return HTTPError("https://gateway", 429, "Too Many Requests", headers, io.BytesIO(body))
+
+
+class _OkResponse:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return b'{"ok": true}'
+
+
+def test_concurrency_429_waits_and_resends(monkeypatch):
+    attempts = []
+
+    def urlopen(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise _rate_limited(b'{"message": "API key concurrency limit reached"}')
+        return _OkResponse()
+
+    monkeypatch.setattr(harness_backends.request, "urlopen", urlopen)
+    monkeypatch.setattr(harness_backends.time, "sleep", lambda seconds: None)
+    events = []
+    result = harness_backends._post_json("https://gateway", {}, {}, on_retry=events.append)
+    assert result == {"ok": True}
+    assert len(attempts) == 3
+    assert [event["event"] for event in events] == ["concurrency_wait"] * 2
+
+
+def test_other_429_fails_at_once_with_limit_details(monkeypatch):
+    attempts = []
+
+    def urlopen(*args, **kwargs):
+        attempts.append(1)
+        raise _rate_limited(b'{"message": "daily quota exceeded"}')
+
+    monkeypatch.setattr(harness_backends.request, "urlopen", urlopen)
+    monkeypatch.setattr(harness_backends.time, "sleep", lambda seconds: None)
+    with pytest.raises(HTTPError, match="Retry-After.*daily quota"):
+        harness_backends._post_json("https://gateway", {}, {})
+    assert len(attempts) == 1

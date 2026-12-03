@@ -1,0 +1,9 @@
+{"order_index": 0, "target_id": "U0080", "input_tokens": 3665, "output_tokens": 1303, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 3663, "thinking_tokens": 280}
+{"order_index": 1, "target_id": "U0149", "input_tokens": 4435, "output_tokens": 1721, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 4433, "thinking_tokens": 435}
+{"order_index": 2, "target_id": "U0012", "input_tokens": 13283, "output_tokens": 2398, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 13281, "thinking_tokens": 1062}
+{"order_index": 3, "target_id": "U0024", "input_tokens": 13423, "output_tokens": 2319, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 13421, "thinking_tokens": 800}
+{"order_index": 4, "target_id": "U0052", "input_tokens": 14645, "output_tokens": 2535, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 14643, "thinking_tokens": 828}
+{"order_index": 5, "target_id": "U0011", "input_tokens": 11279, "output_tokens": 2153, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 11277, "thinking_tokens": 391}
+{"order_index": 6, "target_id": "U0008", "input_tokens": 5331, "output_tokens": 2071, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 5329, "thinking_tokens": 460}
+{"order_index": 7, "target_id": "U0007", "input_tokens": 9516, "output_tokens": 1981, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 9514, "thinking_tokens": 320}
+{"order_index": 8, "target_id": "U0002", "input_tokens": 10280, "output_tokens": 2390, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 10278, "thinking_tokens": 612}
